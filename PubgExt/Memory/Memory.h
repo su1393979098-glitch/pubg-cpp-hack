@@ -171,7 +171,7 @@ public:
 	* @param count Number of entries
 	* @return true if successful
 	*/
-	bool BatchRead(DriverInterfaceV3::BatchReadEntry* entries, size_t count) const;
+	bool BatchRead(DriverInterfaceV3::BatchReadEntry* entries, size_t count, unsigned char* status = nullptr) const;
 
 	/**
 	* brief Reads memory from the process using a template

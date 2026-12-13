@@ -20,10 +20,13 @@
 #pragma comment(lib, "winmm.lib")
 #include "SharedState.h"
 #include "ESP/Radar.h"
+#include "PerfStats.h"
 
 SharedData GSharedData;
 std::mutex GDataMutex;
 bool GIsRunning = true;
+
+PerfCounters GPerf;
 
 std::shared_ptr<Engine> EngineInstance;
 Radar GRadar;
@@ -122,23 +125,104 @@ void MemoryLoop() {
 	}
 }
 
+// ===========================================================================
+// 基线版性能采样（和优化版同一套计数器，数字可直接对比）
+// ===========================================================================
+static void PerfSample(double iterUs, size_t players, size_t actorTotal)
+{
+	static uint64_t lastQpc = 0;
+	static uint64_t lastIoctl = 0, lastBytes = 0, lastIters = 0;
+	static uint64_t lastStage[7] = { 0 };
+
+	const uint64_t nowQ = PerfQpcNow();
+	if (lastQpc == 0) {
+		lastQpc = nowQ;
+		lastIoctl = GPerf.ioctl.load(std::memory_order_relaxed);
+		lastBytes = GPerf.ioctlBytes.load(std::memory_order_relaxed);
+		lastIters = GPerf.iters.load(std::memory_order_relaxed);
+		for (int i = 0; i < 7; ++i) lastStage[i] = GPerf.stageUs[i].load(std::memory_order_relaxed);
+		return;
+	}
+
+	const double windowUs = (double)(nowQ - lastQpc) * 1e6 / (double)PerfQpcFreq();
+	if (windowUs < 1000000.0) return;
+
+	const uint64_t ioctlNow = GPerf.ioctl.load(std::memory_order_relaxed);
+	const uint64_t bytesNow = GPerf.ioctlBytes.load(std::memory_order_relaxed);
+	const uint64_t iterNow  = GPerf.iters.load(std::memory_order_relaxed);
+	const uint64_t dIter  = iterNow - lastIters;
+	const uint64_t dIoctl = ioctlNow - lastIoctl;
+	const uint64_t dBytes = bytesNow - lastBytes;
+	const double   secs   = windowUs / 1e6;
+
+	if (dIter > 0) {
+		GPerf.loopHz.store((uint32_t)(dIter / secs));
+		GPerf.ioctlPerSec.store((uint32_t)(dIoctl / secs));
+		GPerf.ioctlPerIter.store((uint32_t)(dIoctl / dIter));
+		GPerf.kbPerIter.store((uint32_t)(dBytes / dIter / 1024));
+		GPerf.kbPerSec.store((uint32_t)(dBytes / secs / 1024));
+		GPerf.iterUs.store((uint32_t)iterUs);
+		GPerf.players.store((uint32_t)players);
+		GPerf.actorTotal.store((uint32_t)actorTotal);
+
+		for (int i = 0; i < 7; ++i) {
+			const uint64_t cur = GPerf.stageUs[i].load(std::memory_order_relaxed);
+			GPerf.stageAvgUs[i].store((uint32_t)((cur - lastStage[i]) / dIter));
+			lastStage[i] = cur;
+		}
+
+		LOG("[PERF] hz=%u iter=%.2fms | ioctl/s=%u ioctl/轮=%u | %u KB/轮 %u KB/s | 玩家=%zu 实体=%zu\n",
+			GPerf.loopHz.load(), iterUs / 1000.0,
+			GPerf.ioctlPerSec.load(), GPerf.ioctlPerIter.load(),
+			GPerf.kbPerIter.load(), GPerf.kbPerSec.load(),
+			players, actorTotal);
+		LOG("[PERF]   cache=%uus players=%uus grenade=%uus cam=%uus copy=%uus | 快照=%ums fps=%u fails=%llu\n",
+			GPerf.stageAvgUs[0].load(), GPerf.stageAvgUs[1].load(),
+			GPerf.stageAvgUs[4].load(), GPerf.stageAvgUs[5].load(), GPerf.stageAvgUs[6].load(),
+			GPerf.snapAgeMs.load(), GPerf.fps.load(),
+			(unsigned long long)GPerf.readFails.load());
+	}
+
+	lastQpc = nowQ;
+	lastIoctl = ioctlNow;
+	lastBytes = bytesNow;
+	lastIters = iterNow;
+}
+
 static void MemoryLoopInner() {
 	while (GIsRunning) {
 		int rate = Configs.Survivor.MemoryUpdateRate > 0 ? Configs.Survivor.MemoryUpdateRate : 144;
 		auto target = std::chrono::microseconds(1000000 / rate);
 		auto start = std::chrono::high_resolution_clock::now();
+		const uint64_t iterStartQpc = PerfQpcNow();
+		size_t players = 0, actorTotal = 0;
 
 		if (EngineInstance) {
 			try {
-				g_MemStage = 1; EngineInstance->Cache();
-				
+				g_MemStage = 1;
+				uint64_t t0 = PerfQpcNow();
+				EngineInstance->Cache();
+				GPerf.stageUs[0].fetch_add(PerfQpcUsSince(t0), std::memory_order_relaxed);
+
 				if (!EngineInstance->FrameTranslateError && EngineInstance->PlayerCameraManager != 0) {
-					g_MemStage = 2; EngineInstance->UpdatePlayers();
-					g_MemStage = 3; EngineInstance->UpdateGrenades();
-					g_MemStage = 4; EngineInstance->RefreshViewMatrix();
+					g_MemStage = 2;
+					t0 = PerfQpcNow();
+					EngineInstance->UpdatePlayers();
+					GPerf.stageUs[1].fetch_add(PerfQpcUsSince(t0), std::memory_order_relaxed);
+
+					g_MemStage = 3;
+					t0 = PerfQpcNow();
+					EngineInstance->UpdateGrenades();
+					GPerf.stageUs[4].fetch_add(PerfQpcUsSince(t0), std::memory_order_relaxed);
+
+					g_MemStage = 4;
+					t0 = PerfQpcNow();
+					EngineInstance->RefreshViewMatrix();
+					GPerf.stageUs[5].fetch_add(PerfQpcUsSince(t0), std::memory_order_relaxed);
 				}
 
 				g_MemStage = 5; bool dataChanged = false;
+				t0 = PerfQpcNow();
 				{
 					std::lock_guard<std::mutex> lock(GDataMutex);
 					if (GSharedData.Actors.size() != EngineInstance->Actors.size() || !EngineInstance->FrameTranslateError) {
@@ -157,6 +241,10 @@ static void MemoryLoopInner() {
 						dataChanged = true;
 					}
 				}
+				GPerf.stageUs[6].fetch_add(PerfQpcUsSince(t0), std::memory_order_relaxed);
+
+				players = EngineInstance->Actors.size();
+				actorTotal = EngineInstance->ActorCache.size();
 
 				if (dataChanged) {
 					g_MemStage = 6; Aimbot::Tick();
@@ -175,6 +263,10 @@ static void MemoryLoopInner() {
 
 			} catch (...) {}
 		}
+
+		GPerf.iters.fetch_add(1, std::memory_order_relaxed);
+		PerfSample((double)PerfQpcUsSince(iterStartQpc), players, actorTotal);
+
 		auto end = std::chrono::high_resolution_clock::now();
 		auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
 		
@@ -251,6 +343,17 @@ static void RenderFrameInner() {
 		frameData.CameraCache.POV = Camera::GetCurrentView(frameData.CameraManagerAddr);
 	}
 
+	// 性能计数：快照年龄 + 帧率
+	{
+		const long long nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::system_clock::now().time_since_epoch()).count();
+		long long age = nowMs - frameData.LastUpdateTime;
+		if (age < 0) age = 0;
+		if (age > 2000) age = 2000;
+		GPerf.snapAgeMs.store((uint32_t)age, std::memory_order_relaxed);
+		GPerf.fps.store((uint32_t)(ImGui::GetIO().Framerate + 0.5f), std::memory_order_relaxed);
+	}
+
 	if (ShowMenu) {
 		ImGui::SetNextWindowSize(ImVec2(580, 620));
 		if (ImGui::Begin("##menu", nullptr, 
@@ -299,6 +402,18 @@ static void RenderFrameInner() {
 				}
 			}
 			else if (ActiveTab == 1) {
+				ImGui::TextColored(ImVec4(0, 1, 1, 1), "性能计数器（基线版，每秒刷新）");
+				ImGui::BulletText("读取线程: %u Hz | 单轮 %.2f ms", GPerf.loopHz.load(), GPerf.iterUs.load() / 1000.0);
+				ImGui::BulletText("IOCTL: %u /s | %.1f /轮 | %u KB/轮 (%u KB/s)",
+					GPerf.ioctlPerSec.load(), (double)GPerf.ioctlPerIter.load(),
+					GPerf.kbPerIter.load(), GPerf.kbPerSec.load());
+				ImGui::BulletText("阶段(us/轮): cache %u | players %u | grenade %u | cam %u | copy %u",
+					GPerf.stageAvgUs[0].load(), GPerf.stageAvgUs[1].load(),
+					GPerf.stageAvgUs[4].load(), GPerf.stageAvgUs[5].load(), GPerf.stageAvgUs[6].load());
+				ImGui::BulletText("快照年龄: %u ms | 渲染: %u fps | 读取失败: %llu",
+					GPerf.snapAgeMs.load(), GPerf.fps.load(), (unsigned long long)GPerf.readFails.load());
+
+				ImGui::Spacing();
 				ImGui::TextColored(ImVec4(0, 1, 1, 1), "引擎核心数据");
 				ImGui::BulletText("UWorld: 0x%llX", frameData.UWorld);
 				ImGui::BulletText("GNames: 0x%llX", frameData.GNames);

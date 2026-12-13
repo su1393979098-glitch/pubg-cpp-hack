@@ -33,7 +33,9 @@ public:
 
     bool ReadMemory(int pid, uintptr_t address, void* buffer, size_t size, const char* debugName = nullptr);
     bool WriteMemory(int pid, uintptr_t address, const void* buffer, size_t size);
-    bool BatchReadMemory(int pid, BatchReadEntry* entries, size_t count);
+    // status（可选）：每一条的成功/失败（1/0），长度 = count。
+    // 批量读里某一条失败不再影响其它条，调用方可以据此决定「用旧值还是清零」。
+    bool BatchReadMemory(int pid, BatchReadEntry* entries, size_t count, unsigned char* status = nullptr);
 
     // The driver attaches via KeStackAttachProcess, no CR3 needed. Kept for API compatibility.
     uintptr_t FindRealCr3(int pid, size_t baseAddress, uintptr_t anchor)
