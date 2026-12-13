@@ -174,9 +174,9 @@ bool Memory::Read(uintptr_t address, void* buffer, size_t size, int pid, const c
 	return const_cast<Memory*>(this)->driver.ReadMemory(pid, address, buffer, size, debugName);
 }
 
-bool Memory::BatchRead(DriverInterfaceV3::BatchReadEntry* entries, size_t count) const
+bool Memory::BatchRead(DriverInterfaceV3::BatchReadEntry* entries, size_t count, unsigned char* status) const
 {
-	return const_cast<Memory*>(this)->driver.BatchReadMemory(this->current_process.PID, entries, count);
+	return const_cast<Memory*>(this)->driver.BatchReadMemory(this->current_process.PID, entries, count, status);
 }
 
 

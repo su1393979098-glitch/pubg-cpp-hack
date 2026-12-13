@@ -4,6 +4,7 @@
 //   IOCTL 0x222008 : write - same layout, payload follows the header
 #include "driver_interface_v3.h"
 #include "common.h"
+#include "../PerfStats.h"
 
 #include <tlhelp32.h>
 #include <winternl.h>
@@ -147,9 +148,15 @@ bool DriverInterfaceV3::ReadMemory(int pid, uintptr_t address, void* buffer, siz
         hdr->size = (ULONGLONG)n;
 
         DWORD returned = 0;
-        if (!DeviceIoControl(m_device, PUBG_RW_IOCTL_READ, in.data(), (DWORD)total,
-                             out.data(), (DWORD)total, &returned, nullptr))
+        BOOL ok = DeviceIoControl(m_device, PUBG_RW_IOCTL_READ, in.data(), (DWORD)total,
+                                  out.data(), (DWORD)total, &returned, nullptr);
+        GPerf.ioctl.fetch_add(1, std::memory_order_relaxed);
+        if (!ok)
+        {
+            GPerf.readFails.fetch_add(1, std::memory_order_relaxed);
             return false;
+        }
+        GPerf.ioctlBytes.fetch_add(n, std::memory_order_relaxed);
 
         memcpy(dst + done, out.data() + sizeof(RW_HDR), n);
         done += n;
@@ -183,25 +190,29 @@ bool DriverInterfaceV3::WriteMemory(int pid, uintptr_t address, const void* buff
         memcpy(in.data() + sizeof(RW_HDR), src + done, n);
 
         DWORD returned = 0;
-        if (!DeviceIoControl(m_device, PUBG_RW_IOCTL_WRITE, in.data(), (DWORD)total,
-                             out.data(), (DWORD)total, &returned, nullptr))
-            return false;
+        BOOL ok = DeviceIoControl(m_device, PUBG_RW_IOCTL_WRITE, in.data(), (DWORD)total,
+                                  out.data(), (DWORD)total, &returned, nullptr);
+        GPerf.ioctl.fetch_add(1, std::memory_order_relaxed);
+        if (!ok) return false;
 
         done += n;
     }
     return true;
 }
 
-bool DriverInterfaceV3::BatchReadMemory(int pid, BatchReadEntry* entries, size_t count)
+bool DriverInterfaceV3::BatchReadMemory(int pid, BatchReadEntry* entries, size_t count, unsigned char* status)
 {
     if (!entries)
         return false;
     bool all = true;
     for (size_t i = 0; i < count; ++i)
     {
-        if (!entries[i].buffer || !entries[i].size)
-            continue;
-        if (!ReadMemory(pid, entries[i].address, entries[i].buffer, entries[i].size))
+        bool ok = false;
+        if (entries[i].buffer && entries[i].size && entries[i].address)
+            ok = ReadMemory(pid, entries[i].address, entries[i].buffer, entries[i].size);
+        if (status)
+            status[i] = ok ? 1 : 0;
+        if (!ok)
             all = false;
     }
     return all;

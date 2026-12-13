@@ -4,9 +4,11 @@
 #include "Globals.h"
 #include "../Config/ConfigUtilities.h"
 #include "../driver/syscall.h"
+#include "../PerfStats.h"
 #include <codecvt>
 #include <locale>
 #include <algorithm>
+#include <cstring>
 Engine::Engine()
 {
 	CachedBaseAddress = TargetProcess.GetBaseAddress(ProcessName);
@@ -14,6 +16,15 @@ Engine::Engine()
 	if (InitDecrypt(SDK.Decrypt)) {
 		GetGNames();
 	}
+
+	// 合并读的块布局一次性打出来，训练场日志里可以核对是否和偏移表一致
+	LOG("[PERF] 读块布局: 坐标+速度=0x%X (速度@+0x%X) | 血量块=0x760 (Mesh@+0x%X) | Mesh块=0x%X (可见@+0x%X 骨骼@+0x%X) | 相机块=0x5B4\n",
+		(unsigned)(SDK.ComponentVelocity - SDK.ComponentLocation + sizeof(Vector3)),
+		(unsigned)(SDK.ComponentVelocity - SDK.ComponentLocation),
+		(unsigned)(SDK.Mesh - 0x380),
+		(unsigned)(SDK.StaticMesh + sizeof(uint64_t) - SDK.ComponentToWorld),
+		(unsigned)(SDK.LastRenderTimeOnScreen - SDK.ComponentToWorld),
+		(unsigned)(SDK.StaticMesh - SDK.ComponentToWorld));
 }
 typedef int64_t(__fastcall* DecryptFunctoin)(uintptr_t key, uintptr_t argv);
 inline DecryptFunctoin fnDecryptFunctoin = NULL;
@@ -324,6 +335,9 @@ bool contains(const std::string& haystack, const std::string& needle) {
 }
 void Engine::Cache()
 {
+	// P0-3：所有降频层都以这个计数取模
+	++TickCounter;
+
 	uintptr_t base_data = CachedBaseAddress;
 	if (!base_data) return;
 
@@ -368,9 +382,18 @@ void Engine::Cache()
 		OwningActor = 0;
 		ActorCache.clear(); 
 		Local.KV.clear();
+		m_knownNonPlayers.clear();
+		m_lastActorsArray = 0;
+		bTeamKnown = false;
 		bIsMapInitialized = false;
 	}
 	if (!IsAddrValid(UWorld)) {
+		return;
+	}
+
+	// P0-3 分频：拓扑层（UWorld -> Level -> Actors -> Pawn -> 相机管理器）~10 Hz 就够。
+	// 还没进图（bIsMapInitialized == false）时每轮都跑，保证进图/切图不会变慢。
+	if (bIsMapInitialized && (TickCounter % DivCache) != 0) {
 		return;
 	}
 
@@ -468,6 +491,26 @@ void Engine::Cache()
 		AcknowledgedPawn = xe_decrypt(rawPawn);
 		if (!IsAddrValid(AcknowledgedPawn)) AcknowledgedPawn = 0;
 		lastRawPawn = rawPawn;
+
+		// P0-2：本地 Pawn 只在这里读一次 ObjectID 判明身份（坐在载具里时它不是玩家 Pawn）
+		bIsDriving = false;
+		bTeamKnown = false;
+		LocalCharacterPawn = 0;
+		if (AcknowledgedPawn) {
+			uint32_t pawnRawId = 0;
+			if (TargetProcess.Read(AcknowledgedPawn + SDK.ObjectID, &pawnRawId, sizeof(pawnRawId), "PawnObjectID") && pawnRawId) {
+				const uint32_t pawnId = DecryptCIndex(pawnRawId);
+				std::string pawnName = GetNamesFromList(pawnId);
+				if (pawnName.empty()) {
+					pawnName = GetNames(pawnId);
+					Local.KV[pawnId] = pawnName;
+				}
+				if (IsPlayer(pawnName) == 0) bIsDriving = true;
+				else LocalCharacterPawn = AcknowledgedPawn;
+			} else {
+				LocalCharacterPawn = AcknowledgedPawn;   // 读失败先按玩家处理
+			}
+		}
 	}
 
 	Local.SpectatedCount = spectatedCount;
@@ -476,117 +519,108 @@ void Engine::Cache()
 
 	if (MaxPacket <= 0 || MaxPacket > 20000 || !IsAddrValid(ActorsArray)) return;
 
+	// P0-2：先过滤再读。
+	// 旧逻辑每秒把 490 个 actor 的 ObjectID 全部重读一遍（490 次 IOCTL，一次性 ~2.5 ms 卡顿）；
+	// 现在只对「没见过的地址」读 ObjectID，已确认的玩家 / 投掷物 / 非玩家全部跳过。
 	if (std::chrono::duration_cast<std::chrono::milliseconds>(now - LastActorRefreshTimestamp).count() > 1000 || Actors.empty()) {
-		std::vector<uint64_t> entitylist;
-		entitylist.resize(MaxPacket);
-		std::unique_ptr<uint64_t[]> object_raw_ptr = std::make_unique<uint64_t[]>(MaxPacket);
-		
-		if (!TargetProcess.Read(ActorsArray, object_raw_ptr.get(), MaxPacket * sizeof(uint64_t), "ActorEntityBuffer")) {
+		std::vector<uint64_t> entitylist(MaxPacket);
+		if (!TargetProcess.Read(ActorsArray, entitylist.data(), MaxPacket * sizeof(uint64_t), "ActorEntityBuffer")) {
 			return;
 		}
 
-		for (size_t i = 0; i < MaxPacket; i++) {
-			entitylist[i] = object_raw_ptr[i];
+		// 关卡/数组换了：地址可能被复用，非玩家缓存作废
+		if (ActorsArray != m_lastActorsArray) {
+			m_lastActorsArray = ActorsArray;
+			m_knownNonPlayers.clear();
+			bTeamKnown = false;
 		}
 
-		std::list<std::shared_ptr<ActorEntity>> actors;
-		std::vector<std::shared_ptr<ActorEntity>> grenadeList;
-		std::unordered_map<uint64_t, std::shared_ptr<ActorEntity>> newCache;
+		m_present.clear();
+		m_present.reserve(entitylist.size() * 2);
+		for (uint64_t addr : entitylist) {
+			if (addr >= 0x1000000) m_present.insert(addr);
+		}
 
-		for (size_t i = 0; i < entitylist.size(); i += MAX_BATCH_ENTRIES) {
-			size_t chunkSize = (entitylist.size() - i > MAX_BATCH_ENTRIES) ? MAX_BATCH_ENTRIES : (entitylist.size() - i);
-			DriverInterfaceV3::BatchReadEntry batchEntries[MAX_BATCH_ENTRIES];
-			uint32_t batchObjectIDs[MAX_BATCH_ENTRIES];
-			int activeInBatch = 0;
+		// 已经销毁的实体 / 已不存在的地址，从缓存里清掉
+		for (auto it = ActorCache.begin(); it != ActorCache.end(); ) {
+			if (!m_present.count(it->first)) it = ActorCache.erase(it);
+			else ++it;
+		}
+		for (auto it = m_knownNonPlayers.begin(); it != m_knownNonPlayers.end(); ) {
+			if (!m_present.count(*it)) it = m_knownNonPlayers.erase(it);
+			else ++it;
+		}
 
-			for (size_t j = 0; j < chunkSize; j++) {
-				uintptr_t actorAddr = entitylist[i + j];
-				if (actorAddr < 0x1000000) {
-					batchEntries[j].address = 0;
-					batchEntries[j].size = 0;
-					batchEntries[j].buffer = nullptr;
+		// 真正没见过的地址（稳定状态下每轮 0~几个，不再是一秒 490 次）
+		m_newAddrs.clear();
+		for (uint64_t addr : entitylist) {
+			if (addr < 0x1000000) continue;
+			if (ActorCache.count(addr) || m_knownNonPlayers.count(addr)) continue;
+			m_newAddrs.push_back(addr);
+		}
+
+		for (size_t off = 0; off < m_newAddrs.size(); off += MAX_BATCH_ENTRIES) {
+			const size_t chunk = std::min((size_t)MAX_BATCH_ENTRIES, m_newAddrs.size() - off);
+			m_batch.resize(chunk);
+			m_status.assign(chunk, 0);
+			uint32_t ids[MAX_BATCH_ENTRIES] = { 0 };
+
+			for (size_t j = 0; j < chunk; ++j)
+				m_batch[j] = { m_newAddrs[off + j] + SDK.ObjectID, sizeof(uint32_t), &ids[j] };
+
+			TargetProcess.BatchRead(m_batch.data(), chunk, m_status.data());
+
+			for (size_t j = 0; j < chunk; ++j) {
+				if (!m_status[j] || ids[j] == 0) continue;      // 读失败/空 ID：下一轮再试
+				const uint64_t addr = m_newAddrs[off + j];
+
+				const int id = DecryptCIndex(ids[j]);
+				std::string name = GetNamesFromList(id);
+				if (name.empty()) {
+					name = GetNames(id);
+					Local.KV[id] = name;
+				}
+
+				const int playerType = IsPlayer(name);
+				if (playerType == 0) {
+					const int explosionRadius = IsProjectile(name);
+					if (explosionRadius > 0) {
+						auto grenade = std::make_shared<ActorEntity>(addr);
+						grenade->id = (int)ids[j];
+						grenade->PlayerType = 3;
+						grenade->objName = name;
+						grenade->ExplosionRadius = (float)explosionRadius;
+						ActorCache[addr] = grenade;
+					} else {
+						m_knownNonPlayers.insert(addr);
+					}
 					continue;
 				}
-				batchEntries[j].address = actorAddr + SDK.ObjectID;
-				batchEntries[j].size = sizeof(uint32_t);
-				batchEntries[j].buffer = &batchObjectIDs[j];
-				activeInBatch++;
-			}
 
-			if (activeInBatch == 0) continue;
-
-			if (TargetProcess.BatchRead(batchEntries, chunkSize)) {
-				for (size_t j = 0; j < chunkSize; j++) {
-					uintptr_t actorAddr = entitylist[i + j];
-					if (actorAddr < 0x1000000) continue;
-
-					uint32_t encryptedID = batchObjectIDs[j];
-					if (encryptedID == 0) continue;
-
-					int id = DecryptCIndex(encryptedID);
-					std::string name = GetNamesFromList(id);
-					if (name == "") {
-						name = GetNames(id);
-						Local.KV[id] = name;
-					}
-
-					int playerType = IsPlayer(name);
-					if (playerType == 0) {
-						int explosionRadius = IsProjectile(name);
-						if (explosionRadius > 0) {
-							std::shared_ptr<ActorEntity> grenadeEntity;
-							auto git = ActorCache.find(actorAddr);
-							if (git != ActorCache.end()) {
-								grenadeEntity = git->second;
-							} else {
-								grenadeEntity = std::make_shared<ActorEntity>(actorAddr);
-								grenadeEntity->id = encryptedID;
-								grenadeEntity->PlayerType = 3; 
-								grenadeEntity->objName = name;
-								grenadeEntity->ExplosionRadius = (float)explosionRadius;
-							}
-							newCache[actorAddr] = grenadeEntity;
-							grenadeList.push_back(grenadeEntity);
-						}
-						if (actorAddr == AcknowledgedPawn) {
-							this->bIsDriving = true;
-						}
-						continue; 
-					}
-					if (actorAddr == AcknowledgedPawn) {
-						this->bIsDriving = false;
-						this->LocalCharacterPawn = actorAddr; 
-					}
-
-					std::shared_ptr<ActorEntity> entity;
-					auto it = ActorCache.find(actorAddr);
-					if (it != ActorCache.end()) {
-						entity = it->second;
-					} else {
-						entity = std::make_shared<ActorEntity>(actorAddr);
-						entity->id = encryptedID;
-						entity->PlayerType = playerType;
-						entity->objName = name;
-						entity->TempId = id;
-						GetIndex(entity->index, entity->objName);
-					}
-
-					newCache[actorAddr] = entity;
-					actors.push_back(entity);
-				}
+				auto entity = std::make_shared<ActorEntity>(addr);
+				entity->id = (int)ids[j];
+				entity->PlayerType = playerType;
+				entity->objName = name;
+				entity->TempId = id;
+				GetIndex(entity->index, entity->objName);
+				ActorCache[addr] = entity;
 			}
 		}
-		
-		ActorCache = std::move(newCache);
-		std::vector<std::shared_ptr<ActorEntity>> playerlist;
-		for (std::shared_ptr<ActorEntity> entity : actors) {
-			if (entity->RootComponent) {
-				entity->isCheck = true;
-			}
-			playerlist.push_back(entity);
+
+		// 重建绘制列表
+		Actors.clear();
+		GrenadeActors.clear();
+		Actors.reserve(ActorCache.size());
+		for (auto& kv : ActorCache) {
+			auto& e = kv.second;
+			if (!e) continue;
+			if (e->PlayerType == 3) { GrenadeActors.push_back(e); continue; }
+			if (e->RootComponent) e->isCheck = true;
+			Actors.push_back(e);
 		}
-		Actors = playerlist;
-		GrenadeActors = std::move(grenadeList);
+		std::sort(Actors.begin(), Actors.end(),
+			[](const std::shared_ptr<ActorEntity>& a, const std::shared_ptr<ActorEntity>& b) { return a->Class < b->Class; });
+
 		LastActorRefreshTimestamp = now;
 	}
 
@@ -618,6 +652,7 @@ int Engine::IsProjectile(const std::string& name) {
 
 void Engine::UpdateGrenades() {
 	if (GrenadeActors.empty()) return;
+	if ((TickCounter % DivGrenade) != 0) return;   // P0-3：投掷物 15 Hz 足够
 
 	struct GrenadeReadInfo {
 		std::shared_ptr<ActorEntity> actor;
@@ -625,24 +660,31 @@ void Engine::UpdateGrenades() {
 		uint32_t explodeState = 0;
 		UEVector pos = {};
 		uint64_t encryptedRoot = 0;
+		uint8_t  bulk[0x720] = { 0 };   // Class+0xF8 .. +0x818：RootComponent + 引信 + 状态
 	};
 
 	std::vector<GrenadeReadInfo> infos(GrenadeActors.size());
 
+	// P0-1：原来 3 次小读（0xF8 / 0x80C / 0x600）合并成 1 次 0x720
 	std::vector<DriverInterfaceV3::BatchReadEntry> batch1;
 	for (size_t i = 0; i < GrenadeActors.size(); i++) {
 		infos[i].actor = GrenadeActors[i];
 		auto addr = GrenadeActors[i]->Class;
 		if (!addr) continue;
 
-		batch1.push_back({ addr + SDK.RootComponent, sizeof(uint64_t), &infos[i].encryptedRoot });
-		batch1.push_back({ addr + SDK.TimeTillExplosion, sizeof(float), &infos[i].timeTillExplosion });
-		batch1.push_back({ addr + SDK.ExplodeState, sizeof(uint32_t), &infos[i].explodeState });
+		batch1.push_back({ addr + SDK.RootComponent, sizeof(infos[i].bulk), infos[i].bulk });
 	}
 
 	for (size_t i = 0; i < batch1.size(); i += MAX_BATCH_ENTRIES) {
 		size_t chunk = std::min((size_t)MAX_BATCH_ENTRIES, batch1.size() - i);
 		TargetProcess.BatchRead(&batch1[i], chunk);
+	}
+
+	for (auto& info : infos) {
+		if (!info.actor) continue;
+		memcpy(&info.encryptedRoot, info.bulk, sizeof(uint64_t));
+		memcpy(&info.timeTillExplosion, info.bulk + (SDK.TimeTillExplosion - SDK.RootComponent), sizeof(float));
+		memcpy(&info.explodeState, info.bulk + (SDK.ExplodeState - SDK.RootComponent), sizeof(uint32_t));
 	}
 
 	std::vector<DriverInterfaceV3::BatchReadEntry> batch2;
@@ -708,184 +750,323 @@ std::string Engine::GetNames(DWORD ID)
 	std::string str(names.buffer);
 	return str;
 }
+// ===========================================================================
+// P0 性能改造后的取数管线
+//
+// 旧 UpdatePlayers() 对每个 actor 每轮打 5 次独立 IOCTL
+// （队伍 4B / 坐标 12B / 速度 12B / 血量 1888B / Mesh 指针 8B），
+// 再加 Mesh 大块 2800B 和最多 15 份骨骼，144 Hz 下约 3~4 万次 IOCTL/秒。
+// 驱动里每次 IOCTL 都要 PsLookupProcessByProcessId + KeStackAttachProcess，
+// 实测跨进程 ~3~6 us（9 KB 大块 ~20 us），这就是掉帧的直接来源。
+//
+// 现在的做法：
+//   P0-1 合并读：坐标+速度 = 1 次 0x118；血量+Mesh 指针 = 1 次 0x760；
+//                Mesh 大块收窄到 0x7C0（只覆盖 ToWorld / LastRenderTime / BoneArray）
+//   P0-2 先过滤：已确认非玩家不再重复读 ObjectID；队友（非本地）不读
+//   P0-3 分频：  坐标 90 Hz、血量 9 Hz、队伍 2 Hz、Mesh 15 Hz、骨骼 18 Hz
+// ===========================================================================
+void Engine::SetLoopRate(int fastHz)
+{
+	if (fastHz < 30) fastHz = 30;
+	if (fastHz > 120) fastHz = 120;
+	if (fastHz == m_fastHz) return;
+	m_fastHz = fastHz;
+
+	auto div = [fastHz](int targetHz) -> uint32_t {
+		int d = fastHz / (targetHz > 0 ? targetHz : 1);
+		return (uint32_t)(d < 1 ? 1 : d);
+	};
+	DivCache   = div(10);
+	DivHealth  = div(9);
+	DivTeam    = div(2);
+	DivMesh    = div(15);
+	DivBones   = div(18);
+	DivGrenade = div(15);
+
+	LOG("[PERF] 分频: 快层 %d Hz -> 拓扑 %d Hz, 血量 %d Hz, 队伍 %d Hz, Mesh %d Hz, 骨骼 %d Hz, 投掷物 %d Hz\n",
+		fastHz, fastHz / (int)DivCache, fastHz / (int)DivHealth, fastHz / (int)DivTeam,
+		fastHz / (int)DivMesh, fastHz / (int)DivBones, fastHz / (int)DivGrenade);
+}
+
 void Engine::UpdatePlayers()
 {
+	uint64_t t0 = PerfQpcNow();
 	UpdateWeaponPhysics();
 	if (Actors.empty()) return;
 
+	// 每轮的「快」层：坐标 + 速度
+	UpdateFastPositions();
+	GPerf.stageUs[1].fetch_add(PerfQpcUsSince(t0), std::memory_order_relaxed);
 
-	struct ActorReadInfo {
-		std::shared_ptr<ActorEntity> actor;
-		int lastTeamNum = 0;
-		UEVector pos = {};
-		Vector3 velocity = Vector3(0.f, 0.f, 0.f);
-		uint8_t meshBulk[0xAF0] = {0};
-		uint8_t healthBulk[0x760] = { 0 };
-		uint8_t fullBoneBuffer[190 * sizeof(FTransform)] = {0}; 
-		uint64_t freshMesh = 0; 
-		
-		bool successPos = false;
-		bool successMesh = false;
-	};
+	// 降频层：血量/队伍、Mesh/骨骼（TickCounter 在 Cache() 里自增）
+	if ((TickCounter % DivHealth) == 0) {
+		t0 = PerfQpcNow();
+		UpdateHealthTeam();
+		GPerf.stageUs[2].fetch_add(PerfQpcUsSince(t0), std::memory_order_relaxed);
+	}
+	if ((TickCounter % DivMesh) == 0) {
+		t0 = PerfQpcNow();
+		UpdateMeshBones();
+		GPerf.stageUs[3].fetch_add(PerfQpcUsSince(t0), std::memory_order_relaxed);
+	}
+}
 
-	std::vector<ActorReadInfo> infos(Actors.size());
-	for (size_t i = 0; i < Actors.size(); i++) infos[i].actor = Actors[i];
+// ---- 快层：Root+0x130(Location) .. +0x248(Velocity 末尾)，1 次 IOCTL / 人 ----
+void Engine::UpdateFastPositions()
+{
+	const size_t n = Actors.size();
+	if (!n) return;
 
-	std::vector<DriverInterfaceV3::BatchReadEntry> batch1;
-	Vector3 localRecoil = {0.f, 0.f, 0.f};
+	const size_t SPAN    = 0x118;                                        // 0x130 -> 0x248
+	const size_t VEL_OFF = SDK.ComponentVelocity - SDK.ComponentLocation; // 0x10C
+
+	if (m_posVelBuf.size() < n * SPAN) m_posVelBuf.assign(n * SPAN, 0);
+	m_batch.resize(n + 1);
+	m_status.resize(n + 1);
+	m_slotA.assign(n, SIZE_MAX);
+
+	size_t cnt = 0;
+	size_t recoilIdx = SIZE_MAX;
+	Vector3 localRecoil = { 0.f, 0.f, 0.f };
+	size_t skipped = 0;
+
 	if (AcknowledgedPawn && !bIsDriving) {
-		batch1.push_back({ AcknowledgedPawn + SDK.RecoilADSRotation_CP, sizeof(Vector3), &localRecoil });
+		recoilIdx = cnt;
+		m_batch[cnt++] = { AcknowledgedPawn + SDK.RecoilADSRotation_CP, sizeof(Vector3), &localRecoil };
 	}
 
-	for (size_t i = 0; i < infos.size(); i++) {
-		if (!infos[i].actor->Class || !infos[i].actor->RootComponent || !infos[i].actor->isCheck) continue;
-		batch1.push_back({ infos[i].actor->Class + SDK.LastTeamNum, sizeof(int), &infos[i].lastTeamNum });
-		batch1.push_back({ infos[i].actor->RootComponent + infos[i].actor->RelativeLocation, sizeof(UEVector), &infos[i].pos });
-		batch1.push_back({ infos[i].actor->RootComponent + SDK.ComponentVelocity, sizeof(Vector3), &infos[i].velocity });
-		batch1.push_back({ infos[i].actor->Class + 0x380, 0x760, infos[i].healthBulk });
-		batch1.push_back({ infos[i].actor->Class + SDK.Mesh, sizeof(uint64_t), &infos[i].freshMesh }); 
+	for (size_t i = 0; i < n; ++i) {
+		auto& e = Actors[i];
+		if (!e || !e->RootComponent || !e->isCheck) { skipped++; continue; }
+		// P0-2：队友（非本地 Pawn）整轮跳过，旧逻辑也是读出来再丢掉
+		if (bTeamKnown && e->Class != AcknowledgedPawn && e->LastTeamNum == Local.Teamid) { skipped++; continue; }
+		m_slotA[i] = cnt;
+		m_batch[cnt++] = { e->RootComponent + e->RelativeLocation, SPAN, &m_posVelBuf[i * SPAN] };
 	}
 
-	for (size_t i = 0; i < batch1.size(); i += MAX_BATCH_ENTRIES) {
-		size_t chunk = std::min((size_t)MAX_BATCH_ENTRIES, batch1.size() - i);
-		TargetProcess.BatchRead(&batch1[i], chunk);
-	}
-	Local.Recoil = localRecoil;
+	if (cnt == 0) return;
 
-std::vector<DriverInterfaceV3::BatchReadEntry> batch2;
-	Vector3 localPos = Vector3(CameraEntry.POV.Location.X, CameraEntry.POV.Location.Y, CameraEntry.POV.Location.Z);
+	TargetProcess.BatchRead(m_batch.data(), cnt, m_status.data());
 
-	for (size_t i = 0; i < infos.size(); i++) {
-		auto& a = infos[i].actor;
-		if (!a->Class || !a->RootComponent || !a->isCheck) continue;
+	if (recoilIdx != SIZE_MAX && m_status[recoilIdx]) Local.Recoil = localRecoil;
 
-		a->LastTeamNum = infos[i].lastTeamNum;
-		if (a->Class == AcknowledgedPawn) Local.Teamid = a->LastTeamNum;
-		a->Health = DecryptHealth(infos[i].healthBulk);
-		// Mark dead: invalid health range means dead or garbage actor
-		// a->isDie = (a->Health <= 0.0f || a->Health > 150.0f);
-		
-		if (a->LastTeamNum == Local.Teamid && a->Class != AcknowledgedPawn) continue;
+	for (size_t i = 0; i < n; ++i) {
+		size_t s = m_slotA[i];
+		if (s == SIZE_MAX || !m_status[s]) continue;
 
-		a->UEPosition = infos[i].pos;
-		if (a->UEPosition.X != 0.0 || a->UEPosition.Y != 0.0 || a->UEPosition.Z != 0.0) {
-			a->LastGoodPosition = a->UEPosition;
+		auto& e = Actors[i];
+		const uint8_t* p = &m_posVelBuf[i * SPAN];
+
+		UEVector pos{};
+		Vector3  vel{};
+		memcpy(&pos, p, sizeof(UEVector));
+		memcpy(&vel, p + VEL_OFF, sizeof(Vector3));
+
+		if (pos.X != 0.0f || pos.Y != 0.0f || pos.Z != 0.0f) {
+			e->UEPosition = pos;
+			e->LastGoodPosition = pos;
 		} else {
-			a->UEPosition = a->LastGoodPosition;
+			e->UEPosition = e->LastGoodPosition;   // 读到 0 时保留上一帧有效坐标，避免框闪没
 		}
-		a->Velocity = infos[i].velocity;
-		float distance = Vector3::Distance(localPos, a->GetPosition()) / 100.0f;
+		e->Velocity = vel;
+	}
 
-		if (IsAddrValid(infos[i].freshMesh)) {
-			a->Mesh = infos[i].freshMesh;
-		}
+	GPerf.players.store((uint32_t)n, std::memory_order_relaxed);
+	GPerf.skippedActors.store((uint32_t)skipped, std::memory_order_relaxed);
+}
 
-		if ((a->PlayerType != 0 && distance < (float)Configs.Survivor.MaxDistance) || a->Class == AcknowledgedPawn) {
-			batch2.push_back({ a->Mesh, sizeof(infos[i].meshBulk), &infos[i].meshBulk });
-			infos[i].successPos = true;
+// ---- 中速层：Class+0x380 起 0x760（血量 + Mesh 指针），队伍单独 4B ----
+void Engine::UpdateHealthTeam()
+{
+	const size_t n = Actors.size();
+	if (!n) return;
+
+	const size_t HP_SPAN  = 0x760;                  // Class+0x380 .. +0xAE0（已验证的布局）
+	const size_t MESH_OFF = SDK.Mesh - 0x380;       // 0x250：Mesh 指针正好落在血量块内
+	const bool   readTeam = (TickCounter % DivTeam) == 0;
+
+	if (m_healthBuf.size() < n * HP_SPAN) m_healthBuf.assign(n * HP_SPAN, 0);
+	if (readTeam && m_teamBuf.size() < n) m_teamBuf.assign(n, 0);
+
+	m_batch.resize(n * 2 + 1);
+	m_status.resize(n * 2 + 1);
+	m_slotA.assign(n, SIZE_MAX);
+	m_slotB.assign(n, SIZE_MAX);
+
+	size_t cnt = 0;
+	for (size_t i = 0; i < n; ++i) {
+		auto& e = Actors[i];
+		if (!e || !e->Class) continue;
+		if (bTeamKnown && e->Class != AcknowledgedPawn && e->LastTeamNum == Local.Teamid) continue;
+		m_slotA[i] = cnt;
+		m_batch[cnt++] = { e->Class + 0x380, HP_SPAN, &m_healthBuf[i * HP_SPAN] };
+	}
+
+	// 队伍必须对所有人读（不然 Local.Teamid 永远 0，队友过滤会把所有人挡掉）
+	if (readTeam) {
+		for (size_t i = 0; i < n; ++i) {
+			auto& e = Actors[i];
+			if (!e || !e->Class) continue;
+			m_slotB[i] = cnt;
+			m_batch[cnt++] = { e->Class + SDK.LastTeamNum, sizeof(int), &m_teamBuf[i] };
 		}
 	}
 
-	for (size_t i = 0; i < batch2.size(); i += MAX_BATCH_ENTRIES) {
-		size_t chunk = std::min((size_t)MAX_BATCH_ENTRIES, batch2.size() - i);
-		TargetProcess.BatchRead(&batch2[i], chunk);
-	}
-	std::vector<DriverInterfaceV3::BatchReadEntry> batch3;
-	std::vector<size_t> validIndices;
+	if (cnt == 0) return;
 
-	for (size_t i = 0; i < infos.size(); i++) {
-		if (infos[i].successPos) {
-			validIndices.push_back(i);
-		}
-	}
+	TargetProcess.BatchRead(m_batch.data(), cnt, m_status.data());
 
-	Vector3 stage3CamPos = Vector3(CameraEntry.POV.Location.X, CameraEntry.POV.Location.Y, CameraEntry.POV.Location.Z);
-	std::sort(validIndices.begin(), validIndices.end(), [&](size_t a, size_t b) {
-		float distA = Vector3::Distance(stage3CamPos, infos[a].actor->GetPosition());
-		float distB = Vector3::Distance(stage3CamPos, infos[b].actor->GetPosition());
-		return distA < distB;
-	});
+	for (size_t i = 0; i < n; ++i) {
+		auto& e = Actors[i];
+		if (!e) continue;
 
-	int skeletonsProcessed = 0;
-	int maxSkeletons = 15;
+		if (m_slotA[i] != SIZE_MAX && m_status[m_slotA[i]]) {
+			e->Health = DecryptHealth(&m_healthBuf[i * HP_SPAN]);
 
-	for (size_t idx : validIndices) {
-		auto& info = infos[idx];
-		auto& a = info.actor;
-
-		a->ToWorld = *(FTransform*)(&info.meshBulk[SDK.ComponentToWorld]);
-		a->BoneArray = *(uint64_t*)(&info.meshBulk[SDK.StaticMesh]);
-
-		if (a->Class == AcknowledgedPawn) {
-			continue;
+			uint64_t mesh = 0;
+			memcpy(&mesh, &m_healthBuf[i * HP_SPAN + MESH_OFF], sizeof(uint64_t));
+			if (IsAddrValid(mesh)) e->Mesh = mesh;
 		}
 
-		if (Configs.Survivor.Skeleton && skeletonsProcessed < maxSkeletons) {
-			if (a->BoneArray > 0x1000000) {
-				bool isFemale = (a->objName.find("Female") != std::string::npos);
-				size_t boneCount = isFemale ? 190 : 183;
-				batch3.push_back({ a->BoneArray + (1 * sizeof(FTransform)), boneCount * sizeof(FTransform), &info.fullBoneBuffer });
-				info.successMesh = true;
+		if (m_slotB[i] != SIZE_MAX && m_status[m_slotB[i]]) {
+			e->LastTeamNum = m_teamBuf[i];
+			if (e->Class == AcknowledgedPawn) {
+				Local.Teamid = e->LastTeamNum;
+				bTeamKnown = true;
 			}
-			skeletonsProcessed++;
 		}
 	}
+}
 
-	for (size_t i = 0; i < batch3.size(); i += MAX_BATCH_ENTRIES) {
-		size_t chunk = std::min((size_t)MAX_BATCH_ENTRIES, batch3.size() - i);
-		TargetProcess.BatchRead(&batch3[i], chunk);
+// ---- 慢速层：Mesh 大块（ToWorld / LastRenderTime / BoneArray）+ 骨骼 ----
+void Engine::UpdateMeshBones()
+{
+	const size_t n = Actors.size();
+	if (!n) return;
+
+	const size_t MESH_SPAN  = SDK.StaticMesh + sizeof(uint64_t) - SDK.ComponentToWorld;  // 0x120..0x8E0 = 0x7C0
+	const size_t RENDER_OFF = SDK.LastRenderTimeOnScreen - SDK.ComponentToWorld;        // 0x428
+	const size_t BONEARR_OFF = SDK.StaticMesh - SDK.ComponentToWorld;                   // 0x7B8
+	const size_t BONE_STRIDE = 190 * sizeof(FTransform);                                // 女性 190 根为上限
+	const size_t MAX_MESH  = 24;
+	const size_t MAX_BONES = 15;
+
+	Vector3 cam(CameraEntry.POV.Location.X, CameraEntry.POV.Location.Y, CameraEntry.POV.Location.Z);
+	const float maxDistUU = (float)Configs.Survivor.MaxDistance * 100.0f;
+
+	m_dist.clear();
+	m_dist.reserve(n);
+	for (size_t i = 0; i < n; ++i) {
+		auto& e = Actors[i];
+		if (!e || !e->isCheck || !e->Mesh) continue;
+		if (bTeamKnown && e->Class != AcknowledgedPawn && e->LastTeamNum == Local.Teamid) continue;
+
+		float d = Vector3::Distance(cam, e->GetPosition());
+		if (e->Class == AcknowledgedPawn) {
+			d = -1.0f;                                  // 本地 Pawn 永远排第一（可见性参考时间）
+		} else if (e->PlayerType != 0 && d > maxDistUU) {
+			continue;                                   // 超距目标不读大块
+		}
+		m_dist.push_back({ d, i });
 	}
+	if (m_dist.empty()) return;
 
-	
+	std::sort(m_dist.begin(), m_dist.end(),
+		[](const std::pair<float, size_t>& a, const std::pair<float, size_t>& b) { return a.first < b.first; });
+
+	const size_t k = std::min(m_dist.size(), MAX_MESH);
+	if (m_meshBuf.size() < k * MESH_SPAN) m_meshBuf.assign(k * MESH_SPAN, 0);
+	m_batch.resize(k);
+	m_status.resize(k);
+
+	for (size_t j = 0; j < k; ++j) {
+		auto& e = Actors[m_dist[j].second];
+		m_batch[j] = { e->Mesh + SDK.ComponentToWorld, MESH_SPAN, &m_meshBuf[j * MESH_SPAN] };
+	}
+	TargetProcess.BatchRead(m_batch.data(), k, m_status.data());
+
 	float localRenderTime = 0.0f;
-	for (size_t i = 0; i < infos.size(); i++) {
-		if (infos[i].actor->Class == AcknowledgedPawn && infos[i].successPos) {
-			localRenderTime = *(float*)(&infos[i].meshBulk[SDK.LastRenderTimeOnScreen]);
-			break;
+	for (size_t j = 0; j < k; ++j) {
+		if (!m_status[j]) continue;
+		auto& e = Actors[m_dist[j].second];
+		const uint8_t* p = &m_meshBuf[j * MESH_SPAN];
+
+		memcpy(&e->ToWorld, p + 0, sizeof(FTransform));
+		memcpy(&e->BoneArray, p + BONEARR_OFF, sizeof(uint64_t));
+		memcpy(&e->LastRenderTime, p + RENDER_OFF, sizeof(float));
+
+		if (e->Class == AcknowledgedPawn) localRenderTime = e->LastRenderTime;
+	}
+	if (localRenderTime > 0.0f) {
+		for (size_t j = 0; j < k; ++j) {
+			if (!m_status[j]) continue;
+			auto& e = Actors[m_dist[j].second];
+			if (e->Class == AcknowledgedPawn) continue;
+			e->IsVisible = (e->LastRenderTime + 0.05f >= localRenderTime);
 		}
 	}
 
-	for (size_t i = 0; i < infos.size(); i++) {
-		if (!infos[i].successPos) continue;
-		auto& a = infos[i].actor;
+	if (!Configs.Survivor.Skeleton) return;
 
-		a->LastRenderTime = *(float*)(&infos[i].meshBulk[SDK.LastRenderTimeOnScreen]);
-		if (a->Class != AcknowledgedPawn) {
-			a->IsVisible = (a->LastRenderTime + 0.05f >= localRenderTime);
-		}
+	m_slotB.clear();
+	for (size_t j = 0; j < k && m_slotB.size() < MAX_BONES; ++j) {
+		if (!m_status[j]) continue;
+		auto& e = Actors[m_dist[j].second];
+		if (e->Class == AcknowledgedPawn || e->PlayerType == 0) continue;
+		if (e->BoneArray <= 0x1000000) continue;
+		m_slotB.push_back(j);
+	}
+	if (m_slotB.empty()) return;
 
-		if (a->Class == AcknowledgedPawn) continue;
-		if (!infos[i].successMesh) {
-			continue;
+	const size_t bk = m_slotB.size();
+	if (m_boneBuf.size() < bk * BONE_STRIDE) m_boneBuf.assign(bk * BONE_STRIDE, 0);
+	m_batch.resize(bk);
+	m_status.resize(bk);
+
+	static bool boneCountLogged = false;
+	for (size_t q = 0; q < bk; ++q) {
+		auto& e = Actors[m_dist[m_slotB[q]].second];
+		const size_t boneCount = (e->objName.find("Female") != std::string::npos) ? 190 : 183;
+		m_batch[q] = { e->BoneArray + sizeof(FTransform), boneCount * sizeof(FTransform), &m_boneBuf[q * BONE_STRIDE] };
+		if (!boneCountLogged) {
+			LOG("[PERF] 骨骼块: %zu 根 x %zu B = %zu B/人\n", boneCount, sizeof(FTransform), boneCount * sizeof(FTransform));
+			boneCountLogged = true;
 		}
+	}
+	TargetProcess.BatchRead(m_batch.data(), bk, m_status.data());
+
+	for (size_t q = 0; q < bk; ++q) {
+		if (!m_status[q]) continue;
+		auto& e = Actors[m_dist[m_slotB[q]].second];
+		const uint8_t* base = &m_boneBuf[q * BONE_STRIDE];
 
 		auto GetBone = [&](int idx) -> FTransform {
-			if (idx >= 1 && idx <= 189) {
-				return *(FTransform*)(&infos[i].fullBoneBuffer[(idx - 1) * sizeof(FTransform)]);
-			}
-			return FTransform();
+			FTransform t{};
+			if (idx >= 1 && idx <= 189)
+				memcpy(&t, base + (size_t)(idx - 1) * sizeof(FTransform), sizeof(FTransform));
+			return t;
 		};
 
-		a->Head      = GetBone(a->index.Head);
-		a->neck      = GetBone(a->index.neck);
-		a->pelvis    = GetBone(a->index.pelvis);
-		a->Lshoulder = GetBone(a->index.Lshoulder);
-		a->Lelbow    = GetBone(a->index.Lelbow);
-		a->Lhand     = GetBone(a->index.Lhand);
-		a->Rshoulder = GetBone(a->index.Rshoulder);
-		a->Relbow    = GetBone(a->index.Relbow);
-		a->Rhand     = GetBone(a->index.Rhand);
-		a->Lbuttock  = GetBone(a->index.Lbuttock);
-		a->Lknee     = GetBone(a->index.Lknee);
-		a->Lfoot     = GetBone(a->index.Lfoot);
-		a->Lball     = GetBone(a->index.Lball);
-		a->Rbuttock  = GetBone(a->index.Rbuttock);
-		a->Rknee     = GetBone(a->index.Rknee);
-		a->Rfoot     = GetBone(a->index.Rfoot);
-		a->Rball     = GetBone(a->index.Rball);
+		e->Head      = GetBone(e->index.Head);
+		e->neck      = GetBone(e->index.neck);
+		e->pelvis    = GetBone(e->index.pelvis);
+		e->Lshoulder = GetBone(e->index.Lshoulder);
+		e->Lelbow    = GetBone(e->index.Lelbow);
+		e->Lhand     = GetBone(e->index.Lhand);
+		e->Rshoulder = GetBone(e->index.Rshoulder);
+		e->Relbow    = GetBone(e->index.Relbow);
+		e->Rhand     = GetBone(e->index.Rhand);
+		e->Lbuttock  = GetBone(e->index.Lbuttock);
+		e->Lknee     = GetBone(e->index.Lknee);
+		e->Lfoot     = GetBone(e->index.Lfoot);
+		e->Lball     = GetBone(e->index.Lball);
+		e->Rbuttock  = GetBone(e->index.Rbuttock);
+		e->Rknee     = GetBone(e->index.Rknee);
+		e->Rfoot     = GetBone(e->index.Rfoot);
+		e->Rball     = GetBone(e->index.Rball);
 
-		a->SetUp3();
-		a->bHasBones = true; 
+		e->SetUp3();
+		e->bHasBones = true;
 	}
 }
 
@@ -893,20 +1074,16 @@ std::vector<DriverInterfaceV3::BatchReadEntry> batch2;
 void Engine::RefreshViewMatrix()
 {
 	if (!PlayerCameraManager) return; 
-	
-	float camFov = 0.0f;
-	UEVector camPos = {};
-	UERotator camRot = {};
 
-	DriverInterfaceV3::BatchReadEntry camBatch[3];
-	camBatch[0] = { PlayerCameraManager + SDK.CameraFov, sizeof(float), &camFov };
-	camBatch[1] = { PlayerCameraManager + SDK.CameraPos, sizeof(UEVector), &camPos };
-	camBatch[2] = { PlayerCameraManager + SDK.CameraRot, sizeof(UERotator), &camRot };
+	// P0-1：相机三件套（Pos 0x1068 / Rot 0x1608 / Fov 0x1618）在同一个对象里，
+	// 一次 0x5B4 的连续读代替原来 3 次 IOCTL（省 2 次 attach）。
+	const size_t CAM_SPAN = 0x5B4;    // 0x1068 .. 0x161C
+	uint8_t buf[CAM_SPAN] = { 0 };
 
-	if (TargetProcess.BatchRead(camBatch, 3)) {
-		CameraEntry.POV.FOV = camFov;
-		CameraEntry.POV.Location = camPos;
-		CameraEntry.POV.Rotation = camRot;
+	if (TargetProcess.Read(PlayerCameraManager + SDK.CameraPos, buf, CAM_SPAN, "CameraBulk")) {
+		memcpy(&CameraEntry.POV.Location, buf, sizeof(UEVector));
+		memcpy(&CameraEntry.POV.Rotation, buf + (SDK.CameraRot - SDK.CameraPos), sizeof(UERotator));
+		memcpy(&CameraEntry.POV.FOV, buf + (SDK.CameraFov - SDK.CameraPos), sizeof(float));
 		CameraViewInfo = CameraEntry.POV;
 	}
 }

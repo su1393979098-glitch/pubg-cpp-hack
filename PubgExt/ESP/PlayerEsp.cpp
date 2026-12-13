@@ -13,6 +13,13 @@ void DrawPlayerEsp(const SharedData& data)
 	float minDis = 9999.0f;
 	auto drawList = ImGui::GetBackgroundDrawList();
 
+	// P2-9：实体快照比渲染晚几毫秒。按速度线性外推这一点点，高速横移时框才不会「拖在后面」。
+	const long long nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::system_clock::now().time_since_epoch()).count();
+	float ageSec = (float)(nowMs - data.LastUpdateTime) / 1000.0f;
+	if (ageSec < 0.0f) ageSec = 0.0f;
+	if (ageSec > 0.08f) ageSec = 0.08f;   // 最多外推 80 ms，数据断了也不会乱飞
+
 	for (auto entity : data.Actors)
 	{
 		if (!entity) continue;
@@ -20,7 +27,11 @@ void DrawPlayerEsp(const SharedData& data)
 		if (entity->PlayerType == 0) continue; // Unidentified/Local
 		if (entity->Class == data.AcknowledgedPawn || entity->Class == data.LocalCharacterPawn) continue; // Skip local player
 
-		Vector3 actorPos = entity->GetPosition();
+		// UE 单位/秒；速度异常（瞬移/传送）时不做外推
+		Vector3 ext(0.f, 0.f, 0.f);
+		if (entity->Velocity.Length() < 3000.0f) ext = entity->Velocity * ageSec;
+
+		Vector3 actorPos = entity->GetPosition() + ext;
 		if (actorPos.IsZero()) continue;
 
 		auto& config = Configs.Survivor;
@@ -40,18 +51,19 @@ void DrawPlayerEsp(const SharedData& data)
 		Vector3 footPos;
 
 		if (entity->bHasBones) {
-			headPos = Vector3(entity->Head3D.X, entity->Head3D.Y, entity->Head3D.Z + 10.0f); // Top of head + helmet margin
+			headPos = Vector3(entity->Head3D.X, entity->Head3D.Y, entity->Head3D.Z + 10.0f) + ext; // Top of head + helmet margin
 			
 			// Use the lowest ball-of-foot bone as the actual base of the player (ground level)
 			Vector3 ballL = Vector3(entity->Lball3D.X, entity->Lball3D.Y, entity->Lball3D.Z);
 			Vector3 ballR = Vector3(entity->Rball3D.X, entity->Rball3D.Y, entity->Rball3D.Z);
 			footPos = (ballL.z < ballR.z) ? ballL : ballR; // Z is up in Unreal Engine
+			footPos = footPos + ext;
 
 			// Fallback to foot bones if ball reads fail
 			if (footPos.IsZero()) {
 				Vector3 footL = Vector3(entity->Lfoot3D.X, entity->Lfoot3D.Y, entity->Lfoot3D.Z);
 				Vector3 footR = Vector3(entity->Rfoot3D.X, entity->Rfoot3D.Y, entity->Rfoot3D.Z);
-				footPos = (footL.z < footR.z) ? footL : footR;
+				footPos = ((footL.z < footR.z) ? footL : footR) + ext;
 			}
 
 			// Fallback to actorPos if all bone reads fail
@@ -116,7 +128,7 @@ void DrawPlayerEsp(const SharedData& data)
 					};
 
 					for (auto& bone : bonesToProject) {
-						Vector2 bp = Camera::WorldToScreen(data.CameraCache.POV, Vector3(bone.X, bone.Y, bone.Z));
+						Vector2 bp = Camera::WorldToScreen(data.CameraCache.POV, Vector3(bone.X + ext.x, bone.Y + ext.y, bone.Z + ext.z));
 						if (bp.IsZero()) continue;
 						if (bp.x < minX) minX = bp.x;
 						if (bp.x > maxX) maxX = bp.x;
@@ -185,7 +197,7 @@ void DrawPlayerEsp(const SharedData& data)
 			// Draw Skeleton
 			if (config.Skeleton && entity->bHasBones) {
 				auto W2S = [&](UEVector world) -> Vec2 {
-					Vector2 screen = Camera::WorldToScreen(data.CameraCache.POV, Vector3(world.X, world.Y, world.Z));
+					Vector2 screen = Camera::WorldToScreen(data.CameraCache.POV, Vector3(world.X + ext.x, world.Y + ext.y, world.Z + ext.z));
 					return Vec2(screen.x, screen.y);
 				};
 

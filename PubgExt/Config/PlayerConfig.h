@@ -19,7 +19,7 @@ public:
 	float RadarSize = 200.0f;
 	float RadarRange = 150.0f;
 	int MaxDistance = 1000;
-	int MemoryUpdateRate = 144;
+	int MemoryUpdateRate = 90;      // 快层频率（P0-3 起只表示坐标/相机的更新频率）
 	Colour TextColour = Colour(255, 255, 255);
 	int FontSize = 11;
     void ToJsonColour(json* j, const std::string& name, Colour* colour)
@@ -88,6 +88,9 @@ public:
             MaxDistance = j[ConfigName][LIT("MaxDistance")];
         if (j[ConfigName].contains(LIT("MemoryUpdateRate")))
             MemoryUpdateRate = j[ConfigName][LIT("MemoryUpdateRate")];
+        // 老配置里存的是 144/240，直接迁到新语义（快层 30~120 Hz）
+        if (MemoryUpdateRate < 30 || MemoryUpdateRate > 120)
+            MemoryUpdateRate = 90;
         FromJsonColour(j, LIT("TextColour"), &TextColour);
     }
 };

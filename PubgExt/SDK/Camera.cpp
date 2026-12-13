@@ -121,20 +121,15 @@ MinimalViewInfo Camera::GetCurrentView(uintptr_t managerPtr) {
 	MinimalViewInfo view{};
 	if (!managerPtr) return view;
 
-	float camFov = 0.0f;
-	UEVector camPos = {};
-	UERotator camRot = {};
+	// P0-1：Pos(0x1068) / Rot(0x1608) / Fov(0x1618) 在同一个对象里，
+	// 一次 0x5B4 连续读代替原来 3 次 IOCTL（渲染线程每帧都读，省 2/3 的 attach 开销）
+	const size_t CAM_SPAN = 0x5B4;
+	uint8_t buf[CAM_SPAN] = { 0 };
 
-	DriverInterfaceV3::BatchReadEntry camBatch[3] = {
-		{ managerPtr + SDK.CameraFov, sizeof(float), &camFov },
-		{ managerPtr + SDK.CameraPos, sizeof(UEVector), &camPos },
-		{ managerPtr + SDK.CameraRot, sizeof(UERotator), &camRot }
-	};
-
-	if (TargetProcess.BatchRead(camBatch, 3)) {
-		view.FOV = camFov;
-		view.Location = camPos;
-		view.Rotation = camRot;
+	if (TargetProcess.Read(managerPtr + SDK.CameraPos, buf, CAM_SPAN, "CameraBulk")) {
+		memcpy(&view.Location, buf, sizeof(UEVector));
+		memcpy(&view.Rotation, buf + (SDK.CameraRot - SDK.CameraPos), sizeof(UERotator));
+		memcpy(&view.FOV, buf + (SDK.CameraFov - SDK.CameraPos), sizeof(float));
 	}
 	return view;
 }
