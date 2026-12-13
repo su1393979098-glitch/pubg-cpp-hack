@@ -89,7 +89,24 @@ bool InitializeFeatures() {
 	return true;
 }
 
+static void MemoryLoopInner();
+
+// Guard the memory thread: a bad read must not take the process down.
 void MemoryLoop() {
+	while (GIsRunning) {
+		__try {
+			MemoryLoopInner();
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER) {
+			static int n = 0;
+			if (n++ < 10)
+				LOG("[!] MemoryLoop exception code=0x%08X (total %d), restarting\n", GetExceptionCode(), n);
+			Sleep(50);
+		}
+	}
+}
+
+static void MemoryLoopInner() {
 	while (GIsRunning) {
 		int rate = Configs.Survivor.MemoryUpdateRate > 0 ? Configs.Survivor.MemoryUpdateRate : 144;
 		auto target = std::chrono::microseconds(1000000 / rate);
@@ -151,7 +168,21 @@ void MemoryLoop() {
 	}
 }
 
+static void RenderFrameInner();
+
+// Guard the whole frame: a single bad pointer must not kill the process.
 void RenderFrame() {
+	__try {
+		RenderFrameInner();
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		static int n = 0;
+		if (n++ < 10)
+			LOG("[!] RenderFrame exception code=0x%08X (total %d)\n", GetExceptionCode(), n);
+	}
+}
+
+static void RenderFrameInner() {
 	static bool homeKeyWasPressed = false;
 	bool homeKeyIsPressed = (GetAsyncKeyState(VK_HOME) & 0x8000) != 0;
 	if (homeKeyIsPressed && !homeKeyWasPressed) {
