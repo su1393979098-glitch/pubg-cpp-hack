@@ -621,6 +621,7 @@ void Engine::Cache()
 		std::sort(Actors.begin(), Actors.end(),
 			[](const std::shared_ptr<ActorEntity>& a, const std::shared_ptr<ActorEntity>& b) { return a->Class < b->Class; });
 
+		GPerf.nonPlayerCount.store((uint32_t)m_knownNonPlayers.size(), std::memory_order_relaxed);
 		LastActorRefreshTimestamp = now;
 	}
 

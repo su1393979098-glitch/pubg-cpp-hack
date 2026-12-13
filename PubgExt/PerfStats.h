@@ -51,6 +51,7 @@ struct PerfCounters
     std::atomic<uint32_t> players{ 0 };
     std::atomic<uint32_t> actorTotal{ 0 };
     std::atomic<uint32_t> skippedActors{ 0 };
+    std::atomic<uint32_t> nonPlayerCount{ 0 };   // 已确认非玩家、不再读 ObjectID 的地址数
     std::atomic<uint32_t> ioctlPerSec{ 0 };
     std::atomic<uint32_t> ioctlPerIter{ 0 };
     std::atomic<uint32_t> kbPerIter{ 0 };

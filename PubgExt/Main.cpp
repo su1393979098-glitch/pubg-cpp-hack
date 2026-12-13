@@ -172,11 +172,11 @@ static void PerfSample(double iterUs, size_t players, size_t actorTotal)
 			lastStage[i] = cur;
 		}
 
-		LOG("[PERF] hz=%u iter=%.2fms | ioctl/s=%u ioctl/轮=%u | %u KB/轮 %u KB/s | 玩家=%zu 实体=%zu 过滤=%u\n",
+		LOG("[PERF] hz=%u iter=%.2fms | ioctl/s=%u ioctl/轮=%u | %u KB/轮 %u KB/s | 玩家=%zu 实体=%zu 非玩家缓存=%u 跳过=%u\n",
 			GPerf.loopHz.load(), iterUs / 1000.0,
 			GPerf.ioctlPerSec.load(), GPerf.ioctlPerIter.load(),
 			GPerf.kbPerIter.load(), GPerf.kbPerSec.load(),
-			players, actorTotal, GPerf.skippedActors.load());
+			players, actorTotal, GPerf.nonPlayerCount.load(), GPerf.skippedActors.load());
 		LOG("[PERF]   cache=%uus pos=%uus hp=%uus mesh+bone=%uus grenade=%uus cam=%uus copy=%uus | 快照=%ums fps=%u fails=%llu\n",
 			GPerf.stageAvgUs[0].load(), GPerf.stageAvgUs[1].load(), GPerf.stageAvgUs[2].load(),
 			GPerf.stageAvgUs[3].load(), GPerf.stageAvgUs[4].load(), GPerf.stageAvgUs[5].load(),
