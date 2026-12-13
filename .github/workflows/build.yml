@@ -1,0 +1,39 @@
+name: build
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build (Release x64)
+        run: msbuild PubgExt.sln /p:Configuration=Release /p:Platform=x64 /m /nologo /v:m
+
+      - name: Collect artifact
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path . -Recurse -Filter RuntimeBroker.exe |
+                 Where-Object { $_.FullName -like '*Release*' } |
+                 Select-Object -First 1
+          if (-not $exe) { throw 'RuntimeBroker.exe not found' }
+          Write-Host "artifact: $($exe.FullName)"
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item $exe.FullName out/RuntimeBroker.exe
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PubgExt-Release-x64
+          path: out/RuntimeBroker.exe
+          if-no-files-found: error

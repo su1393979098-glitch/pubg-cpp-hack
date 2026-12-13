@@ -1,0 +1,22 @@
+# build output
+Build/
+out/
+*.obj
+*.pdb
+*.ilk
+*.tlog
+*.lastbuildstate
+
+# visual studio
+.vs/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+
+# runtime
+logs.txt
+config.json
+
+# local tools
+vs_buildtools.exe
