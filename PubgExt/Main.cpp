@@ -159,6 +159,19 @@ void RenderFrame() {
 	}
 	homeKeyWasPressed = homeKeyIsPressed;
 
+	// Overlay must not swallow mouse input while the menu is closed.
+	static int lastMenuState = -1;
+	if ((int)ShowMenu != lastMenuState) {
+		lastMenuState = (int)ShowMenu;
+		HWND hw = Gui.Window.hWnd;
+		if (hw) {
+			LONG ex = GetWindowLongW(hw, GWL_EXSTYLE);
+			if (ShowMenu) ex &= ~WS_EX_TRANSPARENT;
+			else          ex |= WS_EX_TRANSPARENT;
+			SetWindowLongW(hw, GWL_EXSTYLE, ex);
+		}
+	}
+
 	if (TestMouseEnabled) {
 		bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
 		if (altDown && !TestMouseRunning.load(std::memory_order_relaxed)) {
@@ -454,13 +467,18 @@ int Run() {
 	// Console already hidden since we don't allocate one
 	// ShowWindow(GetConsoleWindow(), SW_HIDE);
 
-	// Initialize Discord overlay — hijack existing overlay window, no modifications
-	LOG("[*] Initializing Discord overlay hijack...\n");
-	DiscordOverlay::Run([&]() {
-		Gui.Window.Size = ImVec2((float)DiscordOverlay::ScreenWidth, (float)DiscordOverlay::ScreenHeight);
-		Gui.Window.hWnd = DiscordOverlay::Overlay;
-		RenderFrame();
-	});
+	// Use our own transparent overlay window (no Discord overlay required)
+	int screenW = GetSystemMetrics(SM_CXSCREEN);
+	int screenH = GetSystemMetrics(SM_CYSCREEN);
+	LOG("[*] Starting external overlay window %dx%d ...\n", screenW, screenH);
+	try {
+		Gui.NewWindow("overlay", Vec2((float)screenW, (float)screenH), []() {
+			RenderFrame();
+		});
+	}
+	catch (const std::exception& e) {
+		LOG("[-] Overlay window failed: %s\n", e.what());
+	}
 
 	GIsRunning = false;
 	timeEndPeriod(1);

@@ -375,4 +375,75 @@ LRESULT WINAPI WndProc_External(HWND hWnd, UINT msg, WPARAM wParam,
   return ::DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 */
+// ---------------------------------------------------------------------------
+// Standalone overlay window (no Discord hijack required).
+// The original implementation was commented out in this fork, which left
+// Window.hWnd == NULL and crashed inside the D3D device creation.
+// ---------------------------------------------------------------------------
+LRESULT WINAPI WndProc_External(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
+    return true;
+
+  switch (msg) {
+  case WM_SIZE:
+    if (g_Device.g_pd3dDevice != NULL && wParam != SIZE_MINIMIZED) {
+      g_Device.CleanupRenderTarget();
+      g_Device.g_pSwapChain->ResizeBuffers(0, (UINT)LOWORD(lParam),
+                                           (UINT)HIWORD(lParam),
+                                           DXGI_FORMAT_UNKNOWN, 0);
+      g_Device.CreateRenderTarget();
+    }
+    return 0;
+  case WM_SYSCOMMAND:
+    if ((wParam & 0xfff0) == SC_KEYMENU)
+      return 0;
+    break;
+  case WM_DESTROY:
+    ::PostQuitMessage(0);
+    return 0;
+  }
+  return ::DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+bool OSImGui_External::CreateMyWindow() {
+  WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc_External, 0L, 0L,
+                     GetModuleHandle(NULL), NULL, NULL, NULL, NULL,
+                     Window.wClassName.c_str(), NULL };
+  RegisterClassExW(&wc);
+
+  if (Type == ATTACH) {
+    Window.hWnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        Window.wClassName.c_str(), Window.wName.c_str(), WS_POPUP,
+        CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, NULL, NULL,
+        GetModuleHandle(NULL), NULL);
+    if (Window.hWnd)
+      SetLayeredWindowAttributes(Window.hWnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
+  } else {
+    int screenW = GetSystemMetrics(SM_CXSCREEN);
+    int screenH = GetSystemMetrics(SM_CYSCREEN);
+    Window.hWnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+        Window.wClassName.c_str(), Window.wName.c_str(), WS_POPUP,
+        0, 0, screenW, screenH, NULL, NULL, wc.hInstance, NULL);
+    if (Window.hWnd)
+      SetLayeredWindowAttributes(Window.hWnd, RGB(0, 0, 0), 255, LWA_COLORKEY);
+  }
+
+  Window.hInstance = wc.hInstance;
+
+  if (!Window.hWnd)
+    return false;
+
+  if (!g_Device.CreateDeviceD3D(Window.hWnd)) {
+    g_Device.CleanupDeviceD3D();
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    return false;
+  }
+
+  ShowWindow(Window.hWnd, SW_SHOW);
+  UpdateWindow(Window.hWnd);
+  return true;
+}
+
 } // namespace RenderCore

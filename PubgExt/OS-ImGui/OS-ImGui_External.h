@@ -14,5 +14,6 @@ namespace RenderCore
         void MainLoop();
         bool UpdateWindowData();
         bool PeekEndMessage();
+        bool CreateMyWindow() override;
     };
 }
