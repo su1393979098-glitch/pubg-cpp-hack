@@ -249,7 +249,7 @@ uintptr_t Engine::xe_decrypt(const uintptr_t encrypted)
 
 DWORD Engine::DecryptCIndex(DWORD value)
 {
-	// build 27219588：xored = v ^ 0x661B9583; ((xored<<11)&0xFFFF0000) ^ ror(xored,5) ^ 0x76DB613C
+	// build 27219588锛歺ored = v ^ 0x661B9583; ((xored<<11)&0xFFFF0000) ^ ror(xored,5) ^ 0x76DB613C
 	DWORD xored = value ^ (DWORD)SDK.NameIndexXor1;
 	DWORD rot = _rotr(xored, 5);
 	return (((xored << 11) & 0xFFFF0000) ^ rot ^ (DWORD)SDK.NameIndexXor2);
@@ -284,13 +284,19 @@ void Engine::HealthDecipher(uint8_t* a1, uint32_t a3)
 
 float Engine::DecryptHealth(uint8_t* buffer)
 {
-	uint32_t HeaFlag_Local = SDK.HeaFlag - 0x3B0;
-	uint32_t Health1_Local = SDK.Health1 - 0x3B0;
-	uint32_t Health2_Local = SDK.Health2 - 0x3B0;
-	uint32_t Health3_Local = SDK.Health3 - 0x3B0;
-	uint32_t Health4_Local = SDK.Health4 - 0x3B0;
-	uint32_t Health5_Local = SDK.Health5 - 0x3B0;
-	uint32_t Health6_Local = SDK.Health6 - 0x3B0;
+	uint32_t HeaFlag_Local = SDK.HeaFlag - 0x380;
+	uint32_t Health1_Local = SDK.Health1 - 0x380;
+	uint32_t Health2_Local = SDK.Health2 - 0x380;
+	uint32_t Health3_Local = SDK.Health3 - 0x380;
+	uint32_t Health4_Local = SDK.Health4 - 0x380;
+	uint32_t Health5_Local = SDK.Health5 - 0x380;
+	uint32_t Health6_Local = SDK.Health6 - 0x380;
+
+	// Safety: all indices must stay inside the 0x760-byte health buffer.
+	if (HeaFlag_Local >= 0x760 || Health1_Local + 4 > 0x760 || Health2_Local + 4 > 0x760 ||
+		Health3_Local >= 0x760 || Health4_Local + 4 > 0x760 || Health5_Local >= 0x760 ||
+		Health6_Local + 4 > 0x760)
+		return 0.0f;
 
 	if (buffer[HeaFlag_Local] != 3 && *(uint32_t*)&buffer[Health1_Local])
 	{
@@ -736,7 +742,7 @@ void Engine::UpdatePlayers()
 		batch1.push_back({ infos[i].actor->Class + SDK.LastTeamNum, sizeof(int), &infos[i].lastTeamNum });
 		batch1.push_back({ infos[i].actor->RootComponent + infos[i].actor->RelativeLocation, sizeof(UEVector), &infos[i].pos });
 		batch1.push_back({ infos[i].actor->RootComponent + SDK.ComponentVelocity, sizeof(Vector3), &infos[i].velocity });
-		batch1.push_back({ infos[i].actor->Class + 0x3B0, 0x760, infos[i].healthBulk });
+		batch1.push_back({ infos[i].actor->Class + 0x380, 0x760, infos[i].healthBulk });
 		batch1.push_back({ infos[i].actor->Class + SDK.Mesh, sizeof(uint64_t), &infos[i].freshMesh }); 
 	}
 
@@ -919,3 +925,4 @@ uint64_t Engine::GetActorSize()
 {
 	return MaxPacket;
 }
+
