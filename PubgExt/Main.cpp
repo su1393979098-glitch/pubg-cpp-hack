@@ -257,81 +257,81 @@ static void RenderFrameInner() {
 			ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | 
 			ImGuiWindowFlags_NoTitleBar)) {
 			
-			if (ImGui::Button("VISUALS", ImVec2(100, 30))) ActiveTab = 0;
+			if (ImGui::Button("视觉", ImVec2(100, 30))) ActiveTab = 0;
 			ImGui::SameLine();
-			if (ImGui::Button("DEBUG", ImVec2(100, 30))) ActiveTab = 1;
+			if (ImGui::Button("调试", ImVec2(100, 30))) ActiveTab = 1;
 			ImGui::SameLine();
-			if (ImGui::Button("PLAYER LIST", ImVec2(100, 30))) ActiveTab = 2;
+			if (ImGui::Button("玩家列表", ImVec2(100, 30))) ActiveTab = 2;
 			ImGui::SameLine();
-			if (ImGui::Button("LOGS", ImVec2(100, 30))) ActiveTab = 3;
+			if (ImGui::Button("日志", ImVec2(100, 30))) ActiveTab = 3;
 			ImGui::SameLine();
-			if (ImGui::Button("AIMBOT", ImVec2(100, 30))) ActiveTab = 4;
+			if (ImGui::Button("自瞄", ImVec2(100, 30))) ActiveTab = 4;
 			
 			ImGui::Separator();
 
 			if (ActiveTab == 0) {
-				ImGui::Text("ESP Settings");
-				ImGui::SliderInt("Memory Thread FPS (Hz)", &Configs.Survivor.MemoryUpdateRate, 30, 240);
-				ImGui::Checkbox("Names ESP", &Configs.Survivor.Name);
-				ImGui::Checkbox("Distance ESP", &Configs.Survivor.Distance);
-				ImGui::SliderInt("Max Distance", &Configs.Survivor.MaxDistance, 100, 3000);
-				ImGui::Checkbox("Draw ESP Box", &Configs.Survivor.Box);
-				ImGui::Checkbox("Draw Skeleton", &Configs.Survivor.Skeleton);
-				ImGui::Checkbox("Show Prediction", &Configs.Survivor.Prediction);
-				ImGui::Checkbox("Run Drawing Test (White Box)", &RunDrawingTest);
+				ImGui::Text("透视设置");
+				ImGui::SliderInt("读取线程频率 (Hz)", &Configs.Survivor.MemoryUpdateRate, 30, 240);
+				ImGui::Checkbox("显示名字", &Configs.Survivor.Name);
+				ImGui::Checkbox("显示距离", &Configs.Survivor.Distance);
+				ImGui::SliderInt("最大距离", &Configs.Survivor.MaxDistance, 100, 3000);
+				ImGui::Checkbox("绘制方框", &Configs.Survivor.Box);
+				ImGui::Checkbox("绘制骨骼", &Configs.Survivor.Skeleton);
+				ImGui::Checkbox("显示弹道预判", &Configs.Survivor.Prediction);
+				ImGui::Checkbox("绘制测试（屏幕中心白框）", &RunDrawingTest);
 				
 				ImGui::Separator();
-				if (ImGui::Button("Save Configuration", ImVec2(150, 30))) {
+				if (ImGui::Button("保存配置", ImVec2(150, 30))) {
 					SaveConfig(L"Default");
 				}
 				
 				ImGui::Spacing();
 				ImGui::Separator();
-				ImGui::Text("Hardware Spoofer Diagnostics");
-				ImGui::Text("Hold ALT to randomly move cursor");
-				ImGui::Checkbox("Enable ALT test", &TestMouseEnabled);
+				ImGui::Text("输入通道自检");
+				ImGui::Text("按住 ALT 随机移动鼠标（测试注入）");
+				ImGui::Checkbox("启用 ALT 测试", &TestMouseEnabled);
 				ImGui::Separator();
 
-				ImGui::Checkbox("Radar", &Configs.Survivor.Radar);
+				ImGui::Checkbox("雷达", &Configs.Survivor.Radar);
 				if (Configs.Survivor.Radar) {
-					ImGui::SliderFloat("Radar Size", &Configs.Survivor.RadarSize, 100.0f, 400.0f, "%.0f");
-					ImGui::SliderFloat("Radar Range", &Configs.Survivor.RadarRange, 50.0f, 500.0f, "%.0fm");
+					ImGui::SliderFloat("雷达大小", &Configs.Survivor.RadarSize, 100.0f, 400.0f, "%.0f");
+					ImGui::SliderFloat("雷达范围", &Configs.Survivor.RadarRange, 50.0f, 500.0f, "%.0fm");
 				}
 			}
 			else if (ActiveTab == 1) {
-				ImGui::TextColored(ImVec4(0, 1, 1, 1), "Core Engine Trace");
+				ImGui::TextColored(ImVec4(0, 1, 1, 1), "引擎核心数据");
 				ImGui::BulletText("UWorld: 0x%llX", frameData.UWorld);
 				ImGui::BulletText("GNames: 0x%llX", frameData.GNames);
 				
 				ImGui::Spacing();
-				ImGui::TextColored(ImVec4(1, 0, 1, 1), "Local Player State");
+				ImGui::TextColored(ImVec4(1, 0, 1, 1), "本地玩家状态");
 				ImGui::BulletText("Pawn: 0x%llX", frameData.AcknowledgedPawn);
-				ImGui::BulletText("Team ID: %d", Local.Teamid);
-				ImGui::BulletText("Spectators: %d", Local.SpectatedCount);
-				ImGui::BulletText("Bullet Speed: %.1f m/s", EngineInstance->GetCurrentBulletSpeed());
-				ImGui::BulletText("Gravity: %.2f", EngineInstance->GetCurrentGravity());
+				ImGui::BulletText("队伍 ID: %d", Local.Teamid);
+				ImGui::BulletText("观战人数: %d", Local.SpectatedCount);
+				ImGui::BulletText("子弹初速: %.1f m/s", EngineInstance->GetCurrentBulletSpeed());
+				ImGui::BulletText("重力: %.2f", EngineInstance->GetCurrentGravity());
 
 				ImGui::Spacing();
-				ImGui::TextColored(ImVec4(1, 1, 0, 1), "Camera & Projection");
+				ImGui::TextColored(ImVec4(1, 1, 0, 1), "相机 / 投影");
 				auto& pov = frameData.CameraCache.POV;
-				ImGui::BulletText("Pos: [%.0f, %.0f, %.0f]", pov.Location.X, pov.Location.Y, pov.Location.Z);
-				ImGui::BulletText("FOV: %.1f", pov.FOV);
+				ImGui::BulletText("坐标: [%.0f, %.0f, %.0f]", pov.Location.X, pov.Location.Y, pov.Location.Z);
+				ImGui::BulletText("视场角(FOV): %.1f", pov.FOV);
 
 				ImGui::Spacing();
-				ImGui::TextColored(ImVec4(0, 1, 0, 1), "Actor Diagnostics");
-				ImGui::BulletText("Total Actors: %zu", frameData.Actors.size());
+				ImGui::TextColored(ImVec4(0, 1, 0, 1), "实体诊断");
+				ImGui::BulletText("实体总数: %zu", frameData.Actors.size());
 				
 				if (!frameData.Actors.empty()) {
 					auto& first = frameData.Actors[0];
 					Vector3 pos = first->GetPosition();
 					Vector2 screen = Camera::WorldToScreen(pov, pos);
-					ImGui::BulletText("First Actor: %s", first->objName.c_str());
-					ImGui::BulletText("  -> World: [%.1f, %.1f, %.1f]", pos.x, pos.y, pos.z);
-					ImGui::BulletText("  -> Screen: [%.1f, %.1f]", screen.x, screen.y);
+					ImGui::BulletText("首个实体: %s", first->objName.c_str());
+					ImGui::BulletText("  -> 世界坐标: [%.1f, %.1f, %.1f]", pos.x, pos.y, pos.z);
+					ImGui::BulletText("  -> 屏幕坐标: [%.1f, %.1f]", screen.x, screen.y);
 				}
 
 				ImGui::Separator();
-				if (ImGui::Button("COPY FULL DEBUG REPORT", ImVec2(200, 40))) {
+				if (ImGui::Button("复制完整调试报告", ImVec2(200, 40))) {
 					std::ostringstream oss;
 					oss << "=== GLOBAL STATE ===\n";
 					oss << "UWorld: 0x" << std::hex << frameData.UWorld << "\n";
@@ -373,14 +373,14 @@ static void RenderFrameInner() {
 				}
 			}
 			else if (ActiveTab == 2) {
-				ImGui::Text("Captured Actors (First 30)");
+				ImGui::Text("已捕获实体（前 30 个）");
 				ImGui::Separator();
-				if (ImGui::BeginTable("PlayerTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 300))) {
-					ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 60.0f);
-					ImGui::TableSetupColumn("Team", ImGuiTableColumnFlags_WidthFixed, 40.0f);
-					ImGui::TableSetupColumn("Health", ImGuiTableColumnFlags_WidthFixed, 50.0f);
-					ImGui::TableSetupColumn("Dist", ImGuiTableColumnFlags_WidthFixed, 60.0f);
-					ImGui::TableSetupColumn("Name");
+				if (ImGui::BeginTable("玩家表", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 300))) {
+					ImGui::TableSetupColumn("类型", ImGuiTableColumnFlags_WidthFixed, 60.0f);
+					ImGui::TableSetupColumn("队伍", ImGuiTableColumnFlags_WidthFixed, 40.0f);
+					ImGui::TableSetupColumn("血量", ImGuiTableColumnFlags_WidthFixed, 50.0f);
+					ImGui::TableSetupColumn("距离", ImGuiTableColumnFlags_WidthFixed, 60.0f);
+					ImGui::TableSetupColumn("名称");
 					ImGui::TableHeadersRow();
 
 					int idx = 0;
@@ -389,7 +389,7 @@ static void RenderFrameInner() {
 						ImGui::TableNextRow();
 						
 						ImGui::TableSetColumnIndex(0);
-						ImGui::Text("%s", actor->PlayerType == 1 ? "Bot" : (actor->PlayerType == 2 ? "Player" : "Other"));
+						ImGui::Text("%s", actor->PlayerType == 1 ? "机器人" : (actor->PlayerType == 2 ? "玩家" : "其他"));
 						
 						ImGui::TableSetColumnIndex(1);
 						ImGui::Text("%d", actor->LastTeamNum);
@@ -404,10 +404,10 @@ static void RenderFrameInner() {
 					ImGui::EndTable();
 				}
 				ImGui::Spacing();
-				ImGui::Text("Check 'Run Drawing Test' in Visuals to see these in-game.");
+				ImGui::Text("勾选「视觉 → 绘制测试」可在游戏中看到中心白框。");
 			}
 			else if (ActiveTab == 3) {
-				ImGui::Text("Application Logs");
+				ImGui::Text("程序运行日志");
 				ImGui::Separator();
 				
 				std::string logCopy;
@@ -417,48 +417,58 @@ static void RenderFrameInner() {
 				}
 
 				if (logCopy.empty()) {
-					logCopy = "Waiting for logs...\n";
+					logCopy = "等待日志...\n";
 				}
 
 				logCopy.reserve(logCopy.size() + 1);
 				ImGui::InputTextMultiline("##logs", logCopy.data(), logCopy.capacity(), ImVec2(-FLT_MIN, -FLT_MIN), ImGuiInputTextFlags_ReadOnly);
 			}
 			else if (ActiveTab == 4) {
-				ImGui::Text("Aimbot Settings");
+				ImGui::Text("自瞄设置");
 				ImGui::Separator();
 				
-				ImGui::Checkbox("Enable Aimbot", &Configs.Aimbot.Enabled);
-				ImGui::Checkbox("Visibility Check", &Configs.Aimbot.VisibilityCheck);
-				ImGui::Checkbox("Auto-Bone Selection", &Configs.Aimbot.AutoBone);
+				ImGui::Checkbox("启用自瞄", &Configs.Aimbot.Enabled);
+				ImGui::Checkbox("可见性检测", &Configs.Aimbot.VisibilityCheck);
+				ImGui::Checkbox("自动选择骨骼", &Configs.Aimbot.AutoBone);
 
-				const char* keys[] = { "Left Alt", "Right Click", "Shift", "Mouse 5", "Mouse 4", "Left Mouse" };
-				ImGui::Combo("Toggle Key", &Configs.Aimbot.Hotkey, keys, IM_ARRAYSIZE(keys));
+				const char* keys[] = { "左 Alt", "鼠标右键", "Shift", "鼠标侧键5", "鼠标侧键4", "鼠标左键" };
+				ImGui::Combo("触发按键", &Configs.Aimbot.Hotkey, keys, IM_ARRAYSIZE(keys));
 
 				if (!Configs.Aimbot.AutoBone) {
-				    const char* bones[] = { "Head", "Neck", "Chest", "Pelvis" };
-				    ImGui::Combo("Target Bone", &Configs.Aimbot.TargetBone, bones, IM_ARRAYSIZE(bones));
+				    const char* bones[] = { "头部", "颈部", "胸部", "骨盆" };
+				    ImGui::Combo("目标骨骼", &Configs.Aimbot.TargetBone, bones, IM_ARRAYSIZE(bones));
 				}
 
-				ImGui::SliderFloat("FOV Degrees", &Configs.Aimbot.FOV, 1.0f, 90.0f, "%.1f deg");
+				ImGui::SliderFloat("自瞄范围（度）", &Configs.Aimbot.FOV, 1.0f, 90.0f, "%.1f deg");
 				
 				ImGui::Spacing();
-				ImGui::Text("Recoil Control System (RCS)");
-				ImGui::SliderFloat("RCS Vertical (Pitch)", &Configs.Aimbot.AR_RecoilValue, 0.0f, 100.0f, "%.0f%%");
-				ImGui::SliderFloat("RCS Horizontal (Yaw)", &Configs.Aimbot.AR_RecoilYaw, 0.0f, 100.0f, "%.0f%%");
+				ImGui::Text("后坐力控制 (RCS)");
+				ImGui::SliderFloat("RCS 垂直（俯仰）", &Configs.Aimbot.AR_RecoilValue, 0.0f, 100.0f, "%.0f%%");
+				ImGui::SliderFloat("RCS 水平（偏航）", &Configs.Aimbot.AR_RecoilYaw, 0.0f, 100.0f, "%.0f%%");
 
 				ImGui::Spacing();
-				ImGui::Text("Smoothing Algorithms");
-				ImGui::SliderFloat("AR Smooth Value", &Configs.Aimbot.AR_SmoothValue, 0.1f, 10.0f, "%.1f");
-				ImGui::SliderFloat("Sniper Base Smooth", &Configs.Aimbot.SR_baseSmooth, 0.1f, 10.0f, "%.1f");
-				ImGui::SliderInt("Max Delta (Anti-Snap limit)", &Configs.Aimbot.MaxDelta, 1, 50);
+				ImGui::Text("平滑参数");
+				ImGui::SliderFloat("步枪平滑值", &Configs.Aimbot.AR_SmoothValue, 0.1f, 10.0f, "%.1f");
+				ImGui::SliderFloat("狙击基础平滑", &Configs.Aimbot.SR_baseSmooth, 0.1f, 10.0f, "%.1f");
+				ImGui::SliderInt("最大单帧偏移（防瞬移）", &Configs.Aimbot.MaxDelta, 1, 50);
 
 				ImGui::Spacing();
-				ImGui::Text("Tracking Aggression");
-				ImGui::SliderFloat("Aggression", &Configs.Aimbot.Aggression, 0.5f, 3.0f, "%.2f");
-				ImGui::SliderFloat("Driver Scale", &Configs.Aimbot.DriverScale, 0.10f, 0.50f, "%.2f");
-				ImGui::Checkbox("Lock-On Target", &Configs.Aimbot.LockOnTarget);
+				ImGui::Text("追踪强度");
+				ImGui::SliderFloat("强度", &Configs.Aimbot.Aggression, 0.5f, 3.0f, "%.2f");
+				ImGui::SliderFloat("驱动系数", &Configs.Aimbot.DriverScale, 0.10f, 0.50f, "%.2f");
+				ImGui::Checkbox("锁定目标", &Configs.Aimbot.LockOnTarget);
 			}
 		}
+
+			// ---- 退出按钮（放在菜单最下方） ----
+			ImGui::Separator();
+			ImGui::Spacing();
+			if (ImGui::Button("关闭程序", ImVec2(140, 34))) {
+				GIsRunning = false;
+				PostQuitMessage(0);
+			}
+			ImGui::SameLine();
+			ImGui::TextDisabled("按 HOME 隐藏/显示菜单");
 		ImGui::End();
 	}
 
