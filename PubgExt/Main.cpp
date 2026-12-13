@@ -91,6 +91,21 @@ bool InitializeFeatures() {
 
 static void MemoryLoopInner();
 
+// Last executed stage inside the memory loop (for crash localisation)
+static volatile int g_MemStage = 0;
+static const char* MemStageName(int s) {
+	switch (s) {
+	case 1: return "Cache";
+	case 2: return "UpdatePlayers";
+	case 3: return "UpdateGrenades";
+	case 4: return "RefreshViewMatrix";
+	case 5: return "CopySharedData";
+	case 6: return "AimbotTick";
+	case 7: return "FaultRecovery";
+	default: return "idle";
+	}
+}
+
 // Guard the memory thread: a bad read must not take the process down.
 void MemoryLoop() {
 	while (GIsRunning) {
@@ -100,7 +115,8 @@ void MemoryLoop() {
 		__except (EXCEPTION_EXECUTE_HANDLER) {
 			static int n = 0;
 			if (n++ < 10)
-				LOG("[!] MemoryLoop exception code=0x%08X (total %d), restarting\n", GetExceptionCode(), n);
+				LOG("[!] MemoryLoop exception code=0x%08X at stage=%s (total %d), restarting\n",
+					GetExceptionCode(), MemStageName(g_MemStage), n);
 			Sleep(50);
 		}
 	}
@@ -114,15 +130,15 @@ static void MemoryLoopInner() {
 
 		if (EngineInstance) {
 			try {
-				EngineInstance->Cache();
+				g_MemStage = 1; EngineInstance->Cache();
 				
 				if (!EngineInstance->FrameTranslateError && EngineInstance->PlayerCameraManager != 0) {
-					EngineInstance->UpdatePlayers();
-					EngineInstance->UpdateGrenades();
-					EngineInstance->RefreshViewMatrix();
+					g_MemStage = 2; EngineInstance->UpdatePlayers();
+					g_MemStage = 3; EngineInstance->UpdateGrenades();
+					g_MemStage = 4; EngineInstance->RefreshViewMatrix();
 				}
 
-				bool dataChanged = false;
+				g_MemStage = 5; bool dataChanged = false;
 				{
 					std::lock_guard<std::mutex> lock(GDataMutex);
 					if (GSharedData.Actors.size() != EngineInstance->Actors.size() || !EngineInstance->FrameTranslateError) {
@@ -143,7 +159,7 @@ static void MemoryLoopInner() {
 				}
 
 				if (dataChanged) {
-					Aimbot::Tick();
+					g_MemStage = 6; Aimbot::Tick();
 				}
 
 				static int consecutiveFaults = 0;
@@ -519,3 +535,4 @@ int Run() {
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
 	return Run();
 }
+
